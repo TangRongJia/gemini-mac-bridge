@@ -1,0 +1,12 @@
+Exchange/*
+!Exchange/README.txt
+.lock
+.review.lock
+.last-review
+__pycache__/
+.DS_Store
+.ruff_cache/
+.env*
+*.log
+*.plist
+*.secret
