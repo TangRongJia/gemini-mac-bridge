@@ -10,3 +10,4 @@ __pycache__/
 *.log
 *.plist
 *.secret
+.bridge-state.json

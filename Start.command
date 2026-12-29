@@ -10,11 +10,18 @@ import secrets
 import stat
 import subprocess
 import sys
-import tempfile
 import time
+import unicodedata
+
+base = pathlib.Path(__file__).resolve().parent
+sys.path.append(
+    str(base)
+)  # -I excludes the script directory. Never import from Exchange.
+from bridge_io import MAX_CHANNELS, MAX_REQUEST, NAME, TAG, Inbox, atomic_write
+from work_checks import inspect_work
 
 os.umask(0o077)
-root = pathlib.Path(__file__).resolve().parent / "Exchange"
+root = base / "Exchange"
 commands = {
     "version": ["/usr/bin/sw_vers"],
     "arch": ["/usr/bin/uname", "-m"],
@@ -25,8 +32,11 @@ commands = {
     "python": ["/usr/bin/python3", "--version"],
     "cores": ["/usr/sbin/sysctl", "-n", "hw.logicalcpu"],
 }
-lock = open(pathlib.Path(__file__).resolve().parent / ".lock", "a")
-fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+lock = open(base / ".lock", "a")
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit("当前目录已有桥接服务在运行。")
 home = os.path.expanduser("~")
 commands.update(
     {
@@ -39,20 +49,23 @@ commands.update(
     }
 )
 special = ["apps", "home", "library", "large", "storage"]
-valid = list(commands) + special + ["dev", "bookcheck", "help"]
+valid = (
+    list(commands)
+    + special
+    + ["dev", "bookcheck", "files", "csvcheck", "webcheck", "doctor", "help"]
+)
 if root.is_symlink():
     sys.exit("请使用真实的 Exchange 子目录")
 root.mkdir(mode=0o700, exist_ok=True)
 os.chdir(root)
+target = "result.txt"
 tag = ""
 
 
 def write(text):
     if tag:
         text = tag + " " + text
-    with tempfile.NamedTemporaryFile(mode="w", dir=".", delete=False) as tmp:
-        tmp.write(text)
-    os.replace(tmp.name, "result.txt")
+    atomic_write(target, text)
 
 
 def run(argv, timeout=8):
@@ -77,33 +90,46 @@ def table(rows, n):
     )
 
 
-pending = None
+pending = {}
 
 
-def directory(keys):
-    """A one-time preview binds creation to a single Desktop basename."""
-    global pending
-    if (
-        len(keys) == 2
-        and keys[0] == "plan"
-        and re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}", keys[1])
-    ):
-        name = keys[1]
-        pending = (name, secrets.token_hex(6), time.monotonic() + 180)
-        write(
-            f"预览：仅在 ~/Desktop 创建一个空目录 {name}，不覆盖任何已有项目。核对用户原始要求和路径，若一致且无其他影响，将下一行单独写入 request.txt，180 秒内有效。\ncreate {name} {pending[1]}\n"
-        )
+def directory(body):
+    """Each preview binds a single desktop basename to a one-use token."""
+    now = time.monotonic()
+    for token in list(pending):
+        if pending[token][1] < now:
+            pending.pop(token)
+    command, _, name = body.partition(" ")
+    if command not in ("plan", "create"):
+        write("拒绝创建，代号与名称之间请使用空格。")
         return
-    plan, pending = pending, None
-    if not plan or keys != ["create", plan[0], plan[1]] or time.monotonic() > plan[2]:
-        write("拒绝创建，需先提交 plan 并复核同名目录。")
+    if command == "create":
+        name, _, token = name.rpartition(" ")
+        if token not in pending or name != pending[token][0]:
+            write("拒绝创建，需先提交 plan 并复核同名目录。")
+            return
+        pending.pop(token)
+    if not re.fullmatch(
+        r"[a-zA-Z0-9一-鿿][a-zA-Z0-9一-鿿 _-]{0,62}", name
+    ) or name.endswith(" "):
+        write("拒绝创建。仅支持桌面下一个目录，限中英文、数字、空格、短横线和下划线。")
+        return
+    if command == "plan":
+        if len(pending) >= 32:
+            write("预览过多，请等已有预览过期。")
+            return
+        token = secrets.token_hex(6)
+        pending[token] = (name, now + 180)
+        write(
+            f"预览：仅在 ~/Desktop 创建一个空目录 {name}，不覆盖已有内容。核对名称后用新编号提交下一行，180 秒内有效。\ncreate {name} {token}\n"
+        )
         return
     try:
         fd = os.open(
             os.path.join(home, "Desktop"), os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
         )
         try:
-            os.mkdir(plan[0], 0o700, dir_fd=fd)
+            os.mkdir(name, 0o700, dir_fd=fd)
         finally:
             os.close(fd)
     except FileExistsError:
@@ -112,7 +138,7 @@ def directory(keys):
     except OSError as e:
         write("无法创建目录：" + str(e))
         return
-    write("已创建 ~/Desktop/" + plan[0] + "。未授权该目录的读写。")
+    write("已创建 ~/Desktop/" + name + "。未授权该目录的读写。")
 
 
 def devcheck():
@@ -212,7 +238,7 @@ def devcheck():
                     "{{.Names}} {{.Image}}",
                 ],
             )
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines).replace(home, "~") + "\n"
 
 
 def bookcheck():
@@ -276,6 +302,19 @@ def bookcheck():
 
 
 def scan(key):
+    if key == "doctor":
+        work = pathlib.Path("Work")
+        location = (
+            "已就绪" if not work.is_symlink() and work.is_dir() else "未建立或为链接"
+        )
+        count = sum(
+            1 for f in pathlib.Path(".").glob("request-*.txt") if NAME.fullmatch(f.name)
+        )
+        return (
+            f"桥接 v2 在线，Python {sys.version.split()[0]}，当前 Work {location}。\n"
+            f"编号请求文件={count}/{MAX_CHANNELS}。支持单文件及独立编号两种方式。\n"
+            + ("建议归档已完成的编号请求和结果。\n" if count >= 100 else "")
+        )
     if key == "help":
         return "支持 " + " ".join(valid) + "\n"
     if key == "bookcheck":
@@ -341,18 +380,47 @@ def scan(key):
     )
 
 
-def process(data):
-    """Validate the entire batch before running any fixed queries."""
-    keys = data.decode("ascii", "replace").split()
-    global tag
-    tag = ""
-    if keys and re.fullmatch(r"@[a-zA-Z0-9_-]{1,40}", keys[0]):
-        tag = keys.pop(0)
-    if len(data) <= 512 and keys[:1] in (["plan"], ["create"]):
-        directory(keys)
+def process(data, label, destination):
+    """Validate the entire batch before running fixed queries."""
+    global tag, target
+    target = destination
+    tag = ("@" + label) if label else ""
+    if len(data) > MAX_REQUEST:
+        # Preserve a valid legacy tag even on oversized requests.
+        if not label:
+            token = data.decode("utf-8-sig", "replace").split()[:1]
+            if token and TAG.fullmatch(token[0]):
+                tag = token[0]
+        write("拒绝执行，请求超过 512 字节。")
         return
-    if len(data) > 512 or not 1 <= len(keys) <= 12 or any(k not in valid for k in keys):
-        write("拒绝执行，未运行任何命令。支持 " + " ".join(valid))
+    try:
+        body = unicodedata.normalize("NFC", data.decode("utf-8-sig")).strip()
+    except UnicodeDecodeError:
+        write("拒绝执行，请用 UTF-8 纯文本。")
+        return
+    if body.startswith("@"):
+        parts = body.split(None, 1)
+        if not TAG.fullmatch(parts[0]):
+            write("拒绝执行，编号需为 @ 加 1 到 40 个英文字母、数字、短横线或下划线。")
+            return
+        if label and tag != parts[0]:
+            write("拒绝执行，文件名与正文编号不同。")
+            return
+        tag = parts[0]
+        body = body[len(tag) :]
+    if len(body.splitlines()) > 1 or "\0" in body:
+        write("拒绝执行，仅接受单行请求。")
+        return
+    body = body.strip()
+    keys = body.split()
+    if not keys:
+        write("拒绝执行，缺少代号。可用 help 查看。")
+        return
+    if keys[0] in ("plan", "create"):
+        directory(body)
+        return
+    if len(keys) > 12 or any(k not in valid for k in keys):
+        write("拒绝执行，未运行任何命令。每批最多 12 项，支持 " + " ".join(valid))
         return
     items = list(
         dict.fromkeys(
@@ -369,11 +437,16 @@ def process(data):
         + " ".join(keys)
         + "\n"
     )
+    work_cache = {}
     for key in items:
         write(out + "正在查询 " + key + "，请稍后重读\n")
         out += "[" + key + "]\n"
         try:
-            out += scan(key)
+            out += (
+                inspect_work(key, work_cache)
+                if key in ("files", "csvcheck", "webcheck")
+                else scan(key)
+            )
         except subprocess.TimeoutExpired:
             out += "超时，结果不完整\n"
         except OSError as e:
@@ -382,28 +455,4 @@ def process(data):
 
 
 print("正在监听", root, "，按 Ctrl+C 退出", flush=True)
-last = None
-while True:
-    try:
-        time.sleep(0.5)
-    except KeyboardInterrupt:
-        break
-    try:
-        fd = os.open("request.txt", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as f:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                continue
-            data = f.read(513)
-        if (data, st.st_mtime_ns) == last:
-            continue
-        last = (data, st.st_mtime_ns)
-        if data.strip():
-            process(data)
-    except (OSError, ValueError):
-        continue
-    except Exception as err:
-        try:
-            write("请求失败 " + type(err).__name__ + "，请更换编号重试。")
-        except OSError:
-            pass
+Inbox(base / ".bridge-state.json").run(process)

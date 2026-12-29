@@ -1,8 +1,10 @@
 #!/usr/bin/python3 -I
 import datetime
 import fcntl
+import hashlib
 import os
 import pathlib
+import re
 import secrets
 import stat
 import subprocess
@@ -30,10 +32,22 @@ with os.fdopen(fd, "rb") as f:
     raw = f.read(4097)
 if len(raw) > 4096:
     sys.exit("超出 4096 字节")
-cmd = raw.decode("utf8").strip("\n")
+try:
+    cmd = raw.decode("utf-8-sig").replace("\r\n", "\n").strip("\n")
+except UnicodeDecodeError:
+    sys.exit("请保存为 UTF-8 纯文本。")
 if not cmd or any(not c.isprintable() and c != "\n" for c in cmd):
     sys.exit("拒绝隐藏控制字符")
-if (base / ".last-review").exists() and (base / ".last-review").read_bytes() == raw:
+first = cmd.splitlines()[0]
+match = re.fullmatch(r"#\s*([a-zA-Z0-9_-]{1,64})\s*", first)
+if not match:
+    sys.exit("首行须写 # 任务编号（1 至 64 位英文字母、数字、短横线、下划线）")
+task = match.group(1)
+fingerprint = hashlib.sha256(cmd.encode("utf-8")).hexdigest().encode("ascii")
+if (base / ".last-review").exists() and (base / ".last-review").read_bytes() in (
+    raw,
+    fingerprint,
+):
     sys.exit("已经处理过，请在 shell.txt 加上新的任务编号注释。")
 print("执行目录", base, "。命令将使用当前用户权限，请核查所有行和引用的脚本。")
 for i, line in enumerate(cmd.split("\n"), 1):
@@ -41,7 +55,11 @@ for i, line in enumerate(cmd.split("\n"), 1):
 token = secrets.token_hex(3)
 if input("确认执行请输入 " + token + "，直接回车取消：").strip() != token:
     sys.exit("已取消")
-(base / ".last-review").write_bytes(raw)
+if (base / "Exchange/shell.txt").lstat().st_ino != s.st_ino or (
+    base / "Exchange/shell.txt"
+).lstat().st_mtime_ns != s.st_mtime_ns:
+    sys.exit("请求已更改，请重新审核。")
+(base / ".last-review").write_bytes(fingerprint)
 os.chdir(base)
 env = dict(os.environ)
 env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + env.get("PATH", "/usr/bin:/bin")
@@ -56,7 +74,8 @@ with tempfile.TemporaryFile(dir=base) as log:
     log.seek(0)
     data = log.read(32769)
 out = (
-    datetime.datetime.now(datetime.timezone.utc).isoformat()
+    f"@{task} "
+    + datetime.datetime.now(datetime.timezone.utc).isoformat()
     + " exit="
     + str(code)
     + "\n"
